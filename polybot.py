@@ -1,10 +1,10 @@
 """Polymarket US odds helper. It never places trades.
 
-  pip install requests anthropic
+  pip install requests
   python polybot.py <market link>    # get odds
   python polybot.py score            # check past predictions
 
-Non-Bitcoin markets need the ANTHROPIC_API_KEY environment variable.
+Non-Bitcoin markets need the OPENROUTER_API_KEY environment variable.
 """
 import csv, math, os, re, statistics, sys, time
 from datetime import datetime, timezone
@@ -13,7 +13,8 @@ import requests
 GATEWAY = "https://gateway.polymarket.us"
 COINBASE = "https://api.exchange.coinbase.com/products/BTC-USD"
 LOG = "predictions.csv"
-MODEL = "claude-sonnet-5-5"
+MODELS = ["~anthropic/claude-sonnet-latest", "~openai/gpt-latest",
+          "~google/gemini-pro-latest"]
 LENGTHS = {"5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}
 
 
@@ -49,27 +50,39 @@ def btc_odds(slug):
     return p, f"Start ${open_price:,.2f}, now ${price:,.2f}, {left:.1f} min left."
 
 
+def ask_model(model, prompt):
+    r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=180,
+                      headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+                      json={"model": model, "max_tokens": 4000,
+                            "tools": [{"type": "openrouter:web_search"}],
+                            "messages": [{"role": "user", "content": prompt}]})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"] or ""
+
+
 def ai_odds(title, rules):
-    """Research estimate. The market price is deliberately not shown to the AI."""
-    import anthropic
-    client = anthropic.Anthropic()
+    """Ask several AIs separately and take the middle answer. None sees the market price."""
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        sys.exit("Add your OPENROUTER_API_KEY first.")
     prompt = (f"Today is {datetime.now():%Y-%m-%d %H:%M}. Estimate the chance this market "
               f"resolves YES. Search for current evidence. Don't rely on prediction-market "
               f"prices.\n\nMarket: {title}\nRules: {rules}\n\nGive the best points for and "
               f"against, briefly. End with exactly: PROBABILITY: 0.XX")
-    messages = [{"role": "user", "content": prompt}]
-    while True:
-        reply = client.messages.create(
-            model=MODEL, max_tokens=4000, messages=messages,
-            tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 6}])
-        if reply.stop_reason != "pause_turn":
-            break
-        messages.append({"role": "assistant", "content": reply.content})
-    text = "".join(b.text for b in reply.content if b.type == "text")
-    found = re.findall(r"PROBABILITY:\s*([01]?\.\d+)", text)
-    if not found:
-        sys.exit("No probability returned:\n" + text)
-    return float(found[-1]), text
+    votes, notes = [], []
+    for model in MODELS:
+        name = model.split("/")[1]
+        try:
+            text = ask_model(model, prompt)
+            p = float(re.findall(r"PROBABILITY:\W*([01]?\.\d+)", text)[-1])
+        except Exception as e:
+            notes.append(f"{name}: no answer ({e})")
+            continue
+        votes.append(p)
+        notes.append(f"{name}: {p:.0%}")
+    if not votes:
+        sys.exit("\n".join(notes))
+    summary = f"Middle of {len(votes)} AIs. Spread: {min(votes):.0%} to {max(votes):.0%}"
+    return statistics.median(votes), "\n".join([summary] + notes)
 
 
 def predict(link):
